@@ -1,5 +1,5 @@
 //! `set_response_headers`' remaining-usage headers of the model group that served a call:
-//! `_remaining_usage` over the group's configured `tpm` and `rpm` and this minute's counts.
+//! `_remaining_usage` over the group's `tpm` and `rpm` and this minute's counts.
 
 use std::{sync::Arc, time::SystemTime};
 
@@ -8,10 +8,14 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use litellm_model_catalog::Catalog;
 use litellm_redis_store::{Number, router_usage::Kind};
 use litellm_router_core::{Deployment, UsageWindow, health::current_minute};
 
-use crate::{Gateway, headers::Routing, record, routing::Host, routing_cache::counter};
+use crate::{
+    Gateway, decisions::catalog_row, headers::Routing, record, routing::Host,
+    routing_cache::counter,
+};
 
 const TOKENS: [&str; 2] = ["x-ratelimit-remaining-tokens", "x-ratelimit-limit-tokens"];
 const REQUESTS: [&str; 2] = [
@@ -26,6 +30,27 @@ fn limit(deployment: &Deployment, kind: Kind) -> Option<Number> {
         .as_i64()
         .map(Number::Int)
         .or_else(|| value.as_f64().map(Number::Float))
+}
+
+/// `_set_model_group_info`: the group's limit is its deployments' added up, and with none set the
+/// one the catalog holds for the first deployment's model.
+fn group_limit(deployments: &[Arc<Deployment>], catalog: &Catalog, kind: Kind) -> Option<Number> {
+    total(deployments, kind).or_else(|| catalog_limit(deployments.first()?, catalog, kind))
+}
+
+fn catalog_limit(deployment: &Deployment, catalog: &Catalog, kind: Kind) -> Option<Number> {
+    let provider = Some(deployment.provider());
+    let row = catalog_row(catalog, &deployment.params.model, provider)?;
+    row.get(<&str>::from(kind))?.as_i64().map(Number::Int)
+}
+
+/// `_deployment_tracks_usage`, as far as the catalog decides it: whether it holds a limit for the
+/// deployment's model.
+pub(crate) fn has_catalog_limit<H: Host>(gateway: &Gateway<H>, deployment: &Deployment) -> bool {
+    let cost_map = gateway.cost_map();
+    [Kind::Tpm, Kind::Rpm]
+        .into_iter()
+        .any(|kind| catalog_limit(deployment, cost_map.catalog(), kind).is_some())
 }
 
 fn total(deployments: &[Arc<Deployment>], kind: Kind) -> Option<Number> {
@@ -86,9 +111,11 @@ async fn group_headers<H: Host>(gateway: &Gateway<H>, group: &str) -> Vec<(&'sta
     let Some(deployments) = gateway.router.registry().group(group) else {
         return Vec::new();
     };
+    let cost_map = gateway.cost_map();
+    let limit = |kind| group_limit(&deployments, cost_map.catalog(), kind);
     let limits = [
-        (Kind::Tpm, TOKENS, total(&deployments, Kind::Tpm)),
-        (Kind::Rpm, REQUESTS, total(&deployments, Kind::Rpm)),
+        (Kind::Tpm, TOKENS, limit(Kind::Tpm)),
+        (Kind::Rpm, REQUESTS, limit(Kind::Rpm)),
     ];
     if limits.iter().all(|(_, _, limit)| limit.is_none()) {
         return Vec::new();
@@ -151,4 +178,45 @@ pub(crate) async fn apply_remaining_usage_headers<H: Host>(
         }
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use litellm_router_core::DeploymentSpec;
+    use rstest::rstest;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn deployment(params: Value) -> Arc<Deployment> {
+        Arc::new(
+            Deployment::from_spec(DeploymentSpec {
+                model_name: "judge".to_owned(),
+                litellm_params: params.as_object().unwrap().clone(),
+                ..DeploymentSpec::default()
+            })
+            .unwrap(),
+        )
+    }
+
+    #[rstest]
+    #[case::neither(&[json!({"model": "gemini/gemini-decision-1"})], Some(1500))]
+    #[case::one_deployment(
+        &[json!({"model": "gemini/gemini-decision-1"}), json!({"model": "gemini/gemini-decision-1", "rpm": 7})],
+        Some(7)
+    )]
+    #[case::a_model_with_no_row(&[json!({"model": "hosted_vllm/judge"})], None)]
+    fn a_group_with_no_limit_set_takes_its_models_own(
+        #[case] params: &[Value],
+        #[case] expected: Option<i64>,
+    ) {
+        let rows = json!({"gemini/gemini-decision-1": {"litellm_provider": "gemini", "rpm": 1500}});
+        let catalog = Catalog::parse(rows.to_string().as_bytes()).unwrap().value;
+        let deployments: Vec<_> = params.iter().cloned().map(deployment).collect();
+
+        assert_eq!(
+            group_limit(&deployments, &catalog, Kind::Rpm),
+            expected.map(Number::Int)
+        );
+    }
 }
